@@ -84,7 +84,12 @@ async def _answer_status(c_writer, path, tag):
     c_writer.write(b"HTTP/1.1 200 OK\r\n"
                    b"Content-Type: application/json; charset=utf-8\r\n"
                    b"Access-Control-Allow-Origin: *\r\n"
+                   b"Access-Control-Expose-Headers: *\r\n"
                    b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
+    # 必须把 body 真正发出去：只发头部会让客户端按 Content-Length 等待实体，
+    # 结果连接被关闭 -> curl 报 "transfer closed"(rc=18)、浏览器报
+    # "Failed to fetch"，表现为「上网正常但取不到 A 状态」。
+    c_writer.write(body)
     await c_writer.drain()
 
 

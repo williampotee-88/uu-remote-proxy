@@ -182,6 +182,11 @@ function attemptLine(a) {
   let why = "";
   if (a.http != null) why = "HTTP " + a.http;
   else if (a.err) why = a.err.replace(/^TypeError:\s*/, "");
+  // Optional paths (e.g. the dashboard port, not part of the UU mapping) are
+  // EXPECTED to fail on B -> grey circle, not a red cross.
+  if (a.optional) {
+    return "  ○ " + a.via + " " + a.url + " (" + ms + ") — 可选路径（未映射属正常）";
+  }
   return "  ✕ " + a.via + " " + a.url + " (" + ms + ")" + (why ? " — " + why : "");
 }
 
@@ -216,6 +221,10 @@ if (diagBtn) {
     }
     const hint = levelHint(res.level);
     if (hint) lines.push("⚠️ " + hint);
+    if (p.ok && p.legacy) {
+      lines.push("提示: A 端已应答但为旧版 proxyA.exe（无 magic_ip 应答），" +
+                 "请到 A 机用最新 dist\\proxyA.exe 重启。");
+    }
     if (!p.ok && res.enabled) {
       lines.push("提示: 若“经代理通道”也失败，说明代理本身不通（A 未运行或 UU 映射未开）；" +
                  "若只有“直连映射”失败而其他成功，属正常，不影响使用。");

@@ -23,11 +23,16 @@ const PROXY = { scheme: "socks5", host: "127.0.0.1", port: 10800, proxyDNS: true
 // reserved IP (240.0.0.1, IANA reserved -> never routed). A answers that
 // request locally instead of dialling out. If browsing works at all, this
 // path works too; it needs no extra port mapping.
+// NOTE on the last entry: the dashboard port (10801) is NOT part of the UU
+// mapping, so on machine B it is normally unreachable. It is kept only as a
+// bonus path (e.g. when the extension runs on A itself) and is flagged
+// optional -> the diagnostic shows it as "not mapped" instead of a red cross,
+// which used to look like a failure and sent people chasing a non-issue.
 const STATUS_ENDPOINTS = [
   { url: "http://127.0.0.1:10800/api/status", via: "直连映射" },
   { url: "http://240.0.0.1/api/status",        via: "经代理通道" },
   { url: "http://a-status.proxy/api/status",   via: "经代理(域名)" },
-  { url: "http://127.0.0.1:10801/api/status",  via: "面板端口" }
+  { url: "http://127.0.0.1:10801/api/status",  via: "面板端口", optional: true }
 ];
 
 const PROBE_TIMEOUT = 5000;
@@ -149,7 +154,7 @@ async function probeStatus(name) {
   const attempts = [];
   for (const ep of STATUS_ENDPOINTS) {
     const t0 = Date.now();
-    let rec = { url: ep.url, via: ep.via, ok: false };
+    let rec = { url: ep.url, via: ep.via, ok: false, optional: !!ep.optional };
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT);
@@ -164,6 +169,10 @@ async function probeStatus(name) {
           ok: true, url: ep.url, via: ep.via, ms: rec.ms,
           host: j.host || null,
           clients_online: (j.clients_online != null ? j.clients_online : null),
+          // magic_ip is reported by the FIXED A build (>= the one that also
+          // sends the response body). Its absence means A answered but is
+          // an older build -> prompt the user to update proxyA.exe.
+          legacy: (j.magic_ip == null),
           attempts: attempts
         };
       }
