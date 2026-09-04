@@ -479,11 +479,12 @@ def _dashboard_html():
     <thead><tr><th>时间</th><th>协议</th><th>客户端</th><th>目标</th></tr></thead>
     <tbody id="rows"><tr><td colspan="4">暂无连接</td></tr></tbody>
   </table>
-  <button onclick="this.textContent='正在停止…';fetch('/api/stop',{method:'POST'});"
+  <button id="stopBtn" onclick="stopProxy()"
           style="margin:14px 0 4px;background:#cf222e;color:#fff;border:none;
                  padding:10px 18px;border-radius:8px;cursor:pointer;font-size:14px">
     停止代理
   </button>
+  <p id="stopMsg" style="color:#22c55e;font-size:13px;min-height:20px;margin:0 0 6px"></p>
   <p style="color:#64748b;font-size:12px;line-height:1.8">
     页面每 1 秒自动刷新。停止方式任选：<br>
     ① 点上方「停止代理」按钮；② 双击 <code>stop_proxy_A.bat</code>；
@@ -519,7 +520,26 @@ async function tick(){
     }).join('');
   }catch(e){document.getElementById("state").textContent="无法连接";}
 }
-tick();setInterval(tick,1000);
+var tickTimer=setInterval(tick,1000);
+
+// 「停止代理」：进程会在应答后立刻退出，fetch 常常被直接断开（属正常），
+// 因此无论成功/失败都要给一个明确结果，不能让按钮永远停在「正在停止…」。
+async function stopProxy(){
+  var b=document.getElementById("stopBtn");
+  if(!b||b.disabled)return;
+  var msg=document.getElementById("stopMsg");
+  b.disabled=true;b.textContent="正在停止…";
+  try{
+    await fetch("/api/stop",{method:"POST",cache:"no-store"});
+  }catch(e){}
+  clearInterval(tickTimer);
+  b.textContent="已停止";
+  b.style.background="#1f883d";
+  b.style.cursor="default";
+  if(msg)msg.textContent="代理服务已停止，本页可以关闭。重新启动请双击 proxyA.exe。";
+  var st=document.getElementById("state");
+  if(st){st.textContent="已停止";st.style.color="#94a3b8";}
+}
 </script>
 </body>
 </html>"""
@@ -538,14 +558,18 @@ async def _handle_status(reader, writer):
         path = parts[1].decode("latin-1") if len(parts) >= 2 else "/"
 
         if path == "/api/stop":
-            # 由本机面板「停止代理」按钮触发；仅监听 127.0.0.1，外部不可达
+            # 由本机面板「停止代理」按钮触发；仅监听 127.0.0.1，外部不可达。
+            # 先回 200 再退出，浏览器端据此把按钮从「正在停止…」改成「已停止」；
+            # 若是直接 os._exit 不给应答，页面会一直卡在「正在停止…」。
             try:
-                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
-                             b"Connection: close\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                             b"Content-Length: 2\r\n"
+                             b"Access-Control-Allow-Origin: *\r\n"
+                             b"Connection: close\r\n\r\nok")
                 await writer.drain()
             except Exception:
                 pass
-            asyncio.get_event_loop().call_later(0.3, os._exit, 0)
+            asyncio.get_event_loop().call_later(0.5, os._exit, 0)
             return
 
         if path.split("?", 1)[0] == "/api/status":
