@@ -39,6 +39,9 @@ FIRST_BYTE_TIMEOUT = 30  # 秒
 # 运行状态统计（单事件循环，无需加锁）
 STATS = {"start_time": None, "total": 0, "active": 0, "recent": []}
 
+# 流量统计（字节）：up = B->外网 上行，down = 外网->B 下行
+TRAFFIC = {"up": 0, "down": 0}
+
 # 接入终端登记表：终端名 -> {ip, first, last, beats}
 # B 机的连接在 UU 端口映射后源 IP 都是 A 本机回环，无法靠 IP 区分终端，
 # 因此由 B 端（浏览器扩展 / 脚本）定期上报 ?client=<终端名> 完成登记与心跳。
@@ -150,13 +153,15 @@ def _close(writer):
         pass
 
 
-async def _pump(reader, writer, tag):
-    """单向搬运数据，直到任一侧关闭或出错。"""
+async def _pump(reader, writer, tag, direction=None):
+    """单向搬运数据，直到任一侧关闭或出错。direction 为流量统计方向。"""
     try:
         while True:
             data = await reader.read(BUF_SIZE)
             if not data:
                 break
+            if direction:
+                TRAFFIC[direction] += len(data)
             writer.write(data)
             await writer.drain()
     except asyncio.CancelledError:
@@ -169,8 +174,8 @@ async def _pump(reader, writer, tag):
 
 async def _relay(c_reader, c_writer, r_reader, r_writer, tag):
     """在客户端与目标服务器之间双向搬运数据。"""
-    t1 = asyncio.ensure_future(_pump(c_reader, r_writer, tag + " 上行"))
-    t2 = asyncio.ensure_future(_pump(r_reader, c_writer, tag + " 下行"))
+    t1 = asyncio.ensure_future(_pump(c_reader, r_writer, tag + " 上行", "up"))
+    t2 = asyncio.ensure_future(_pump(r_reader, c_writer, tag + " 下行", "down"))
     try:
         await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
     finally:
@@ -378,6 +383,7 @@ async def _handle_http(c_reader, c_writer, first_byte, tag, bump):
     bump("HTTP %s" % method, "%s:%d" % (host, port))
     r_writer.write(payload)
     await r_writer.drain()
+    TRAFFIC["up"] += len(payload)  # 首个请求包不经过 _pump，单独计入上行
     await _relay(c_reader, c_writer, r_reader, r_writer, tag)
 
 
@@ -426,6 +432,9 @@ def _status_json():
         "uptime": up,
         "total": STATS["total"],
         "active": STATS["active"],
+        "traffic_up": TRAFFIC["up"],
+        "traffic_down": TRAFFIC["down"],
+        "traffic_total": TRAFFIC["up"] + TRAFFIC["down"],
         "recent": STATS["recent"][-50:],
         "clients": clients,
         "clients_online": sum(1 for c in clients if c["online"]),
@@ -467,6 +476,8 @@ def _dashboard_html():
     <div class="card"><div class="k">已运行</div><div class="v" id="uptime">-</div></div>
     <div class="card"><div class="k">累计连接</div><div class="v" id="total">0</div></div>
     <div class="card"><div class="k">当前活跃</div><div class="v" id="active">0</div></div>
+    <div class="card"><div class="k">总流量（↑+↓）</div><div class="v" id="ttotal">0 B</div></div>
+    <div class="card"><div class="k">实时速度</div><div class="v" id="tspeed">↑ 0 | ↓ 0</div></div>
     <div class="card"><div class="k">接入终端（在线）</div><div class="v" id="clients">0</div></div>
   </div>
   <h2>接入终端</h2>
@@ -495,6 +506,14 @@ def _dashboard_html():
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){
   return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c];});}
 function fmt(s){var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (h>0?h+"h ":"")+m+"m "+x+"s";}
+function fmtB(n){var u=["B","KB","MB","GB","TB"],i=0;while(n>=1024&&i<4){n/=1024;i++;}
+  return (i===0?n:n.toFixed(n>=100?0:n>=10?1:2))+" "+u[i];}
+// 速度 = 相邻两次轮询的流量差 / 时间差（面板 1 秒轮询一次）
+var _pt=null,_ptd=null;
+function speedOf(cur,prev,now,then){
+  if(prev==null||!then||now<=then)return "0 B/s";
+  return fmtB((cur-prev)/(now-then))+"/s";
+}
 async function tick(){
   try{
     var r=await fetch("/api/status");var d=await r.json();
@@ -502,6 +521,12 @@ async function tick(){
     document.getElementById("uptime").textContent=fmt(d.uptime);
     document.getElementById("total").textContent=d.total;
     document.getElementById("active").textContent=d.active;
+    document.getElementById("ttotal").textContent=fmtB(d.traffic_total||0);
+    var now=Date.now()/1000;
+    document.getElementById("tspeed").textContent=
+      "↑ "+speedOf(d.traffic_up||0,_pt&&_pt.up,now,_ptd)+" | ↓ "+
+      speedOf(d.traffic_down||0,_pt&&_pt.down,now,_ptd);
+    _pt={up:d.traffic_up||0,down:d.traffic_down||0};_ptd=now;
     var cl=d.clients||[];
     document.getElementById("clients").textContent=(d.clients_online||0)+" / "+cl.length;
     var cb=document.getElementById("crows");
