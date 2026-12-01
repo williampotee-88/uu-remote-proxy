@@ -449,6 +449,8 @@ def _dashboard_html():
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Cache-Control" content="no-store">
+<link rel="icon" href="data:,">
 <title>A机代理运行状态</title>
 <style>
   body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
@@ -487,6 +489,7 @@ def _dashboard_html():
     <tbody id="crows"><tr><td colspan="6">暂无终端上报</td></tr></tbody>
   </table>
   <h2>最近连接</h2>
+  <table>
     <thead><tr><th>时间</th><th>协议</th><th>客户端</th><th>目标</th></tr></thead>
     <tbody id="rows"><tr><td colspan="4">暂无连接</td></tr></tbody>
   </table>
@@ -509,14 +512,16 @@ function fmt(s){var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=s%60;return (
 function fmtB(n){var u=["B","KB","MB","GB","TB"],i=0;while(n>=1024&&i<4){n/=1024;i++;}
   return (i===0?n:n.toFixed(n>=100?0:n>=10?1:2))+" "+u[i];}
 // 速度 = 相邻两次轮询的流量差 / 时间差（面板 1 秒轮询一次）
-var _pt=null,_ptd=null;
+var _pt=null,_ptd=null,_failCnt=0;
 function speedOf(cur,prev,now,then){
   if(prev==null||!then||now<=then)return "0 B/s";
   return fmtB((cur-prev)/(now-then))+"/s";
 }
 async function tick(){
   try{
-    var r=await fetch("/api/status");var d=await r.json();
+    // 加 cache: no-store 避免浏览器/扩展缓存状态；个别浏览器扩展会 monkey-patch
+    // fetch，因此只失败时累计，连续 3 次失败才真正把状态改为"无法连接"，避免偶发一闪。
+    var r=await fetch("/api/status",{cache:"no-store"});var d=await r.json();
     document.getElementById("addr").textContent=d.listen_host+":"+d.listen_port;
     document.getElementById("uptime").textContent=fmt(d.uptime);
     document.getElementById("total").textContent=d.total;
@@ -539,11 +544,22 @@ async function tick(){
       }).join('');
     }
     var tb=document.getElementById("rows");
-    if(!d.recent.length){tb.innerHTML='<tr><td colspan="4">暂无连接</td></tr>';return;}
-    tb.innerHTML=d.recent.slice().reverse().map(function(e){
-      return '<tr><td>'+e.ts+'</td><td><span class="tag">'+e.proto+'</span></td><td>'+e.client+'</td><td>'+e.target+'</td></tr>';
-    }).join('');
-  }catch(e){document.getElementById("state").textContent="无法连接";}
+    if(!d.recent.length){tb.innerHTML='<tr><td colspan="4">暂无连接</td></tr>';}
+    else{
+      tb.innerHTML=d.recent.slice().reverse().map(function(e){
+        return '<tr><td>'+e.ts+'</td><td><span class="tag">'+e.proto+'</span></td><td>'+e.client+'</td><td>'+e.target+'</td></tr>';
+      }).join('');
+    }
+    var st=document.getElementById("state");
+    if(st){st.textContent="运行中";st.style.color="#22c55e";}
+    _failCnt=0;
+  }catch(e){
+    _failCnt++;
+    if(_failCnt>=3){
+      var st=document.getElementById("state");
+      if(st){st.textContent="无法连接";st.style.color="#94a3b8";}
+    }
+  }
 }
 var tickTimer=setInterval(tick,1000);
 

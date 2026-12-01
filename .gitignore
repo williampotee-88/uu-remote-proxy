@@ -10,3 +10,6 @@ __pycache__/
 
 # Workspace identity & memory notes (personal info, do not publish)
 .workbuddy/
+
+# temporary PyInstaller spec from the rename-build flow
+proxyA_new.spec
