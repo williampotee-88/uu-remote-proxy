@@ -1,10 +1,18 @@
 {
   "manifest_version": 3,
   "name": "Via A Proxy",
-  "version": "1.6.1",
+  "version": "1.8.0",
   "description": "Toggle this browser's traffic through A's SOCKS5 proxy at 127.0.0.1:10800, with live connection status and terminal-name reporting. Other apps keep using the local network.",
-  "permissions": ["proxy", "storage", "alarms"],
-  "host_permissions": ["<all_urls>"],
+  "minimum_chrome_version": "88",
+  "permissions": ["proxy", "storage", "alarms", "clipboardWrite", "notifications"],
+  "icons": { "16": "icon.png", "48": "icon.png", "128": "icon.png" },
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://240.0.0.1/*",
+    "http://a-status.proxy/*",
+    "https://api.ipify.org/*",
+    "https://ipwho.is/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },

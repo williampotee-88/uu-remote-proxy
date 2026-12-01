@@ -3,57 +3,95 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { font-family: "Microsoft YaHei", sans-serif; width: 260px; padding: 16px;
-           margin: 0; color: #222; }
-    h3 { margin: 0 0 10px 0; font-size: 16px; color: #1f6feb; }
-    .state { padding: 10px 12px; border-radius: 6px; background: #f3f5f8;
-             border: 1px solid #d0d7de; margin-bottom: 10px; font-weight: bold; }
-    .conn { padding: 10px 12px; border-radius: 6px; margin-bottom: 12px;
-            font-weight: bold; font-size: 13px; line-height: 1.4; }
-    .conn.ok { background: #e6ffed; border: 1px solid #2da44e; color: #1a7f37; }
-    .conn.bad { background: #ffebe9; border: 1px solid #cf222e; color: #cf222e; }
-    .on { color: #2da44e; }
-    .off { color: #cf222e; }
-    button { width: 100%; padding: 12px 0; font-size: 15px; border: none;
-             border-radius: 6px; cursor: pointer; color: #fff; }
-    .btn-on { background: #2da44e; }
-    .btn-off { background: #cf222e; }
-    .btn-refresh { background: #1f6feb; margin-top: 8px; padding: 8px 0; font-size: 13px; }
-    .row { margin-top: 12px; }
-    .row label { display: block; font-size: 12px; color: #555; margin-bottom: 4px; }
-    .row input { width: 100%; box-sizing: border-box; padding: 8px 10px; font-size: 13px;
-                 border: 1px solid #d0d7de; border-radius: 6px; }
-    .saved { font-size: 11px; color: #2da44e; margin-top: 4px; height: 14px; }
-    .err { display: none; margin-top: 8px; padding: 8px 10px; border-radius: 6px;
-           background: #ffebe9; border: 1px solid #cf222e; color: #a40e26;
-           font-size: 11px; line-height: 1.5; word-break: break-all; }
-    .btn-diag { background: #57606a; margin-top: 8px; padding: 8px 0; font-size: 13px; }
-    .diag { display: block; margin: 8px 0 0; padding: 8px 10px; border-radius: 6px;
-            background: #f6f8fa; border: 1px solid #d0d7de; color: #333;
-            font-size: 11px; line-height: 1.6; white-space: pre-wrap;
-            word-break: break-all; max-height: 220px; overflow: auto; }
-    .tip { margin-top: 10px; font-size: 11px; color: #888; line-height: 1.5; }
+    :root {
+      --bg:#fff; --fg:#1f2328; --muted:#656d76; --border:#d8dee4;
+      --surface:#f6f8fa; --blue:#0969da;
+      --ok-bg:#dafbe1; --ok-border:#4ac26b; --ok-fg:#1a7f37;
+      --bad-bg:#ffebe9; --bad-border:#cf222e; --bad-fg:#a40e26;
+      --warn-bg:#fff8c5; --warn-border:#d4a72c; --warn-fg:#7d4e00;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg:#0d1117; --fg:#e6edf3; --muted:#8b949e; --border:#30363d;
+        --surface:#161b22; --blue:#58a6ff;
+        --ok-bg:#0f2f1a; --ok-border:#238636; --ok-fg:#3fb950;
+        --bad-bg:#2d1114; --bad-border:#da3633; --bad-fg:#f85149;
+        --warn-bg:#2b2008; --warn-border:#9e6a03; --warn-fg:#e3b341;
+      }
+    }
+    body { font-family:"Microsoft YaHei",sans-serif; width:280px; padding:14px; margin:0;
+           background:var(--bg); color:var(--fg); }
+    h3 { margin:0 0 10px; font-size:15px; font-weight:500; color:var(--blue);
+         display:flex; align-items:center; gap:8px; }
+    .ver { font-size:11px; font-weight:400; color:var(--muted); background:var(--surface);
+           border:1px solid var(--border); border-radius:10px; padding:2px 7px; }
+    .card { border-radius:8px; padding:12px; margin-bottom:10px; border:1px solid var(--border);
+            background:var(--surface); }
+    .card.ok { background:var(--ok-bg); border-color:var(--ok-border); color:var(--ok-fg); }
+    .card.bad { background:var(--bad-bg); border-color:var(--bad-border); color:var(--bad-fg); }
+    .card.warn { background:var(--warn-bg); border-color:var(--warn-border); color:var(--warn-fg); }
+    .card-head { display:flex; align-items:center; gap:8px; font-size:14px; font-weight:500; }
+    .dot { width:9px; height:9px; border-radius:50%; background:currentColor; flex:0 0 auto; }
+    .age { margin-left:auto; font-size:11px; font-weight:400; opacity:.8; }
+    .card-detail { font-size:12px; line-height:1.6; margin-top:6px; }
+    .kv { display:flex; align-items:center; gap:6px; }
+    .copy { font-size:11px; padding:1px 6px; margin-left:auto; border:1px solid var(--border);
+            border-radius:4px; background:var(--bg); color:var(--blue); cursor:pointer; }
+    button { width:100%; padding:11px 0; font-size:14px; font-weight:500; border:none;
+             border-radius:6px; cursor:pointer; color:#fff; }
+    button:disabled { opacity:.6; cursor:default; }
+    .btn-on { background:var(--ok-border); }
+    .btn-off { background:var(--bad-border); }
+    .sub-actions { display:flex; gap:8px; margin-top:8px; }
+    .sub-actions button { padding:7px 0; font-size:12px; font-weight:400; background:var(--surface);
+                          color:var(--fg); border:1px solid var(--border); }
+    .emergency { margin-top:8px; padding:7px 0; font-size:12px; font-weight:400;
+                 background:var(--bg); color:var(--bad-fg); border:1px dashed var(--bad-border); }
+    .err { display:none; margin-top:8px; padding:8px 10px; border-radius:6px;
+           background:var(--bad-bg); border:1px solid var(--bad-border); color:var(--bad-fg);
+           font-size:11px; line-height:1.5; word-break:break-all; }
+    .diag { display:none; margin:8px 0 0; padding:8px 10px; border-radius:6px;
+            background:var(--surface); border:1px solid var(--border); color:var(--fg);
+            font-size:11px; line-height:1.7; max-height:220px; overflow:auto; }
+    .diag-title { font-size:11px; color:var(--muted); margin-bottom:6px; }
+    .diag-line { display:flex; align-items:baseline; gap:6px; padding:1px 0; }
+    .diag-line .dot { width:7px; height:7px; }
+    .diag-line .why { margin-left:auto; color:var(--muted); font-size:11px; text-align:right; }
+    .name-row { margin-top:10px; border-top:1px solid var(--border); padding-top:8px; }
+    .name-toggle { background:none; border:none; color:var(--blue); font-size:12px; font-weight:400;
+                   padding:0; text-align:left; width:auto; cursor:pointer; }
+    .name-panel { margin-top:8px; }
+    .name-panel label { display:block; font-size:11px; color:var(--muted); margin-bottom:4px; }
+    .name-panel input { width:100%; box-sizing:border-box; padding:7px 9px; font-size:12px;
+                        border:1px solid var(--border); border-radius:6px;
+                        background:var(--bg); color:var(--fg); }
+    .saved { font-size:11px; color:var(--ok-fg); margin-top:4px; height:14px; }
+    .tip { margin-top:10px; font-size:11px; color:var(--muted); line-height:1.5; }
   </style>
 </head>
 <body>
-  <h3>Via A Proxy</h3>
-  <div class="state" id="status">…</div>
-  <div class="conn" id="conn">连接检测中…</div>
+  <h3>Via A Proxy <span class="ver" id="ver">v1.7.0</span></h3>
+  <div class="card" id="card">
+    <div class="card-head"><span class="dot"></span><span id="ctitle">连接检测中…</span><span class="age" id="gage"></span></div>
+    <div class="card-detail" id="cdetail"></div>
+  </div>
   <button id="toggle">…</button>
   <div class="err" id="err"></div>
-  <button id="refresh" class="btn-refresh">刷新连接状态</button>
-  <button id="diag" class="btn-diag">一键诊断</button>
-  <pre class="diag" id="diagout" style="display:none"></pre>
-
-  <div class="row">
-    <label for="cname">本机终端名称（A 机面板按此显示）</label>
-    <input id="cname" maxlength="32" placeholder="如：B-会议室电脑" />
-    <div class="saved" id="saved"></div>
+  <div class="sub-actions">
+    <button id="refresh">刷新状态</button>
+    <button id="diag">一键诊断</button>
   </div>
-
-  <p class="tip">代理 127.0.0.1:10800（SOCKS5）。开启后本浏览器走 A 的网络，
-     其余应用仍用 B 本机网络。开启期间每分钟向 A 上报一次终端名，
-     A 的面板即可看到"谁在借网"。连接状态每 8 秒自动刷新。</p>
+  <button id="panic" class="emergency">紧急恢复本机网络（清除此扩展设置的代理）</button>
+  <div class="diag" id="diagout"></div>
+  <div class="name-row">
+    <button class="name-toggle" id="nameToggle">终端名称：… ›</button>
+    <div class="name-panel" id="namePanel" style="display:none">
+      <label for="cname">A 机面板按此名称显示本机（自动生成，可修改）</label>
+      <input id="cname" maxlength="32" placeholder="如：B-会议室电脑" />
+      <div class="saved" id="saved"></div>
+    </div>
+  </div>
+  <p class="tip">代理 127.0.0.1:10800（SOCKS5）。开启前会先检查 A 是否可达，连不上时不会开启，避免断网。「紧急恢复」用于代理异常时一键回到本机网络（clear_proxy_B.bat 清不掉扩展代理，只有这个按钮可以）。状态每 15 秒自动刷新。</p>
   <script src="popup.js"></script>
 </body>
 </html>

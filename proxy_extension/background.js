@@ -9,7 +9,12 @@
 // Every async branch catches its own errors and ALWAYS calls sendResponse,
 // otherwise the popup callback never fires and the UI looks frozen.
 
-const PROXY = { scheme: "socks5", host: "127.0.0.1", port: 10800, proxyDNS: true };
+// NOTE: do NOT add 'proxyDNS' here. It is not part of the Chrome proxy API
+// schema; some Chrome/Edge versions reject the whole set() call with
+// "Invalid invocation", leaving the browser in direct mode while the extension
+// thinks it is using A. SOCKS5 fixed_servers already sends hostnames to the
+// proxy (remote DNS) by default in Chrome.
+const PROXY = { scheme: "socks5", host: "127.0.0.1", port: 10800 };
 
 // A's status endpoints, tried in order.
 //
@@ -35,7 +40,18 @@ const STATUS_ENDPOINTS = [
   { url: "http://127.0.0.1:10801/api/status",  via: "面板端口", optional: true }
 ];
 
-const PROBE_TIMEOUT = 5000;
+// Kept short on purpose: four endpoints are tried in sequence, so 5s each
+// meant a 20s worst case that outlived the popup's 14s status timeout.
+const PROBE_TIMEOUT = 3000;
+// Per-endpoint timeout for the public-IP detectors (2 endpoints -> 8s worst).
+const IP_TIMEOUT = 4000;
+// Quick single-endpoint preflight used BEFORE enabling the proxy. The direct
+// mapped port does NOT go through the proxy (loopback bypass), so it answers
+// even while the proxy is off — perfect for "is A alive at all?".
+const PREFLIGHT_TIMEOUT = 1500;
+// Constraint: probe worst case (4x3s=12s) and IP worst case (2x4s=8s) run in
+// PARALLEL inside the "status" message; the popup waits 14s. Never raise
+// PROBE_TIMEOUT past ~3s without also raising the popup's status timeout.
 
 function errText(e) {
   try {
@@ -135,11 +151,18 @@ async function fetchIp() {
   for (const u of DETECT) {
     try {
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 6000);
-      const r = await fetch(u, { signal: ctrl.signal });
-      clearTimeout(t);
-      if (r.ok) {
-        const ip = parseIp(await r.text());
+      const t = setTimeout(() => ctrl.abort(), IP_TIMEOUT);
+      let r, text = null;
+      try {
+        r = await fetch(u, { signal: ctrl.signal });
+        // body read stays inside the abort timer: a hung response body must
+        // not outlive the timeout (previously cleared too early)
+        if (r.ok) text = await r.text();
+      } finally {
+        clearTimeout(t);
+      }
+      if (text) {
+        const ip = parseIp(text);
         if (ip) return ip;
       }
     } catch (e) { /* try next endpoint */ }
@@ -158,11 +181,16 @@ async function probeStatus(name) {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), PROBE_TIMEOUT);
-      const r = await fetch(ep.url + q, { signal: ctrl.signal, cache: "no-store" });
-      clearTimeout(t);
-      rec.ms = Date.now() - t0;
-      if (r.ok) {
-        const j = await r.json();
+      let r, j = null;
+      try {
+        r = await fetch(ep.url + q, { signal: ctrl.signal, cache: "no-store" });
+        rec.ms = Date.now() - t0;
+        if (r.ok) j = await r.json();   // body read still covered by the abort timer
+        else rec.http = r.status;
+      } finally {
+        clearTimeout(t);
+      }
+      if (j) {
         rec.ok = true;
         attempts.push(rec);
         return {
@@ -176,9 +204,8 @@ async function probeStatus(name) {
           attempts: attempts
         };
       }
-      rec.http = r.status;
     } catch (e) {
-      rec.ms = Date.now() - t0;
+      rec.ms = rec.ms || Date.now() - t0;
       rec.err = String((e && e.message) || e);
     }
     attempts.push(rec);
@@ -186,27 +213,98 @@ async function probeStatus(name) {
   return { ok: false, attempts: attempts };
 }
 
-// ----------------------------------------------------------------- heartbeat
+// ------------------------------------------------------------------ preflight
+// One fast, single-endpoint check used before switching the proxy ON. The
+// browser bypasses the proxy for loopback, so this answers even while the
+// proxy is still OFF — exactly what we need to avoid black-holing all
+// browser traffic into a dead port.
+async function probeQuick(name) {
+  const q = "?client=" + encodeURIComponent(name || "未命名终端");
+  const t0 = Date.now();
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), PREFLIGHT_TIMEOUT);
+    let j = null;
+    try {
+      const r = await fetch("http://127.0.0.1:10800/api/status" + q,
+        { signal: ctrl.signal, cache: "no-store" });
+      if (r.ok) j = await r.json();
+    } finally {
+      clearTimeout(t);
+    }
+    if (j) return { ok: true, ms: Date.now() - t0, host: j.host || null };
+    return { ok: false, ms: Date.now() - t0 };
+  } catch (e) {
+    return { ok: false, ms: Date.now() - t0 };
+  }
+}
+
+// ----------------------------------------------------------------- diagnostics
+// Lightweight in-memory ring buffer persisted to storage.local so the popup
+// can show recent events even after the service worker was recycled.
+async function logEvent(kind, detail) {
+  try {
+    const d = await storageGet("log");
+    const arr = (d && Array.isArray(d.log)) ? d.log : [];
+    arr.push({ t: Date.now(), k: String(kind).slice(0, 40),
+               d: String(detail || "").slice(0, 200) });
+    while (arr.length > 30) arr.shift();
+    await storageSet({ log: arr });
+  } catch (e) { /* logging must never break the caller */ }
+}
+
+// Alert once (not spam) after repeated heartbeat failures.
+function notifyOffline(streak) {
+  try {
+    chrome.storage.local.get("offlineNotified", (v) => {
+      if (v && v.offlineNotified) return;
+      chrome.storage.local.set({ offlineNotified: true });
+      try {
+        chrome.notifications.create("viaA-offline", {
+          type: "basic",
+          iconUrl: "icon.png",
+          title: "Via A Proxy：连接中断",
+          message: "已连续 " + streak + " 次连不上 A。浏览器可能已无法上网，" +
+                   "请检查 A 机 proxyA 或 UU 映射；也可点扩展图标 → 紧急恢复本机网络。"
+        });
+      } catch (e) { /* notifications unavailable */ }
+    });
+  } catch (e) { /* ignore */ }
+}
 // Report this browser's terminal name to A so A's dashboard can list which
 // machines are borrowing its network. Runs even when the popup is closed.
 async function heartbeat() {
   let d = {};
   try {
-    d = await storageGet(["enabled", "clientName"]);
+    d = await storageGet(["enabled", "clientName", "failStreak"]);
   } catch (e) { return null; }
   if (!d.enabled) return null;   // not borrowing A's network -> don't register
   const st = await probeStatus(d.clientName || "未命名终端");
   if (st && st.ok) {
-    const keep = { lastPeer: st.host || null, lastVia: st.via || null,
-                   lastProbeAt: Date.now() };
-    storageSet(keep).catch(() => {});
+    // Recovered (or still healthy): reset the failure streak and clear the
+    // "offline" notification latch so a future outage can alert again.
+    if ((d.failStreak || 0) > 0) logEvent("heartbeat-recovered", "对端 " + (st.host || "?"));
+    storageSet({ lastPeer: st.host || null, lastVia: st.via || null,
+                 lastOkAt: Date.now(), lastProbeAt: Date.now(),
+                 failStreak: 0, offlineNotified: false }).catch(() => {});
     return st;
   }
-  storageSet({ lastProbeAt: Date.now() }).catch(() => {});
+  // Failed attempt: count the streak and alert once after 3 consecutive
+  // failures. lastOkAt is intentionally NOT updated — the popup shows it
+  // as "上次成功 N 前", which is the honest number.
+  const streak = ((d.failStreak || 0) + 1);
+  storageSet({ lastProbeAt: Date.now(), failStreak: streak }).catch(() => {});
+  logEvent("heartbeat-fail", "连续 " + streak + " 次");
+  if (streak >= 3) notifyOffline(streak);
   return null;
 }
 
 // ------------------------------------------------------------ message router
+// Serializes toggle handling: two popups clicking at once must not race the
+// storage write (the popup has its own button lock, but background is the
+// single source of truth).
+let toggleBusy = false;
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
@@ -214,9 +312,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       // One-shot snapshot for the popup: switch state + public IP + A status.
       if (type === "status") {
-        const d = await storageGet(["enabled", "clientName", "lastPeer"]);
+        const d = await storageGet(["enabled", "clientName", "lastPeer",
+                                    "lastOkAt", "lastProbeAt"]);
         const ps = await proxyState();
         const en = !!d.enabled;
+        // Cross-check: storage says ON but Chrome's actual proxy state was
+        // wiped (policy / another extension). Without this the card would
+        // happily show "已连接 A" while browsing direct — the exact false
+        // positive the old proxyDNS bug produced.
+        const rulesPort = (ps.rules && ps.rules.singleProxy &&
+                           ps.rules.singleProxy.port) || null;
+        const proxyOk = !en || (ps.mode === "fixed_servers" && rulesPort === 10800);
+        if (en && !proxyOk) logEvent("proxy-overwritten",
+          "mode=" + (ps.mode || "无") + " level=" + (ps.level || "?"));
         const [ip, st] = await Promise.all([
           fetchIp(),
           en ? probeStatus(d.clientName) : Promise.resolve(null)
@@ -227,9 +335,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           level: ps.level || null,
           mode: ps.mode || null,
           error: ps.error || null,
+          proxyOk: proxyOk,
           ip: ip,
           probe: st,
-          lastPeer: (st && st.ok && st.host) ? st.host : (d.lastPeer || null)
+          lastPeer: (st && st.ok && st.host) ? st.host : (d.lastPeer || null),
+          // Last SUCCESSFUL confirmation of A (heartbeat). The popup shows
+          // this as "xx 秒前" — an honest "freshness" figure.
+          lastOkAt: d.lastOkAt || null,
+          lastProbeAt: d.lastProbeAt || null
         });
       }
 
@@ -241,23 +354,69 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
 
       if (type === "toggle") {
-        const d = await storageGet(["enabled", "clientName"]);
-        const next = !d.enabled;
-        const r = await setProxy(next);
-        await storageSet({ enabled: next });
-        const ps = await proxyState();
-        const out = {
-          enabled: next,
-          ok: r.ok,
-          error: r.error || null,
-          level: ps.level || null,
-          mode: ps.mode || null
-        };
-        if (next) {
-          // register immediately instead of waiting for the next alarm tick
-          heartbeat().catch(() => {});
+        if (toggleBusy) {
+          return sendResponse({ error: "上一次切换仍在进行中，请稍候再试", busy: true });
         }
-        return sendResponse(out);
+        toggleBusy = true;
+        try {
+          const d = await storageGet(["enabled", "clientName"]);
+          const next = !d.enabled;
+          if (next) {
+            // Preflight BEFORE black-holing browser traffic into a dead port:
+            // if A is unreachable, refuse to enable and keep direct access.
+            const pre = await probeQuick(d.clientName);
+            if (!pre.ok) {
+              logEvent("toggle-refused", "A 不可达，保持本机网络");
+              return sendResponse({
+                enabled: false, ok: false, refused: true,
+                error: "连不上 A 机（proxyA 未运行或 UU 映射未开），已保持本机网络，未开启代理。"
+              });
+            }
+          }
+          const r = await setProxy(next);
+          // Only persist when Chrome actually accepted the change. Otherwise
+          // the popup would show "via A" while the browser is still in direct
+          // mode (exactly what the illegal proxyDNS field used to cause).
+          const effective = r.ok ? next : !!d.enabled;
+          if (r.ok) {
+            await storageSet({ enabled: next });
+            logEvent(next ? "proxy-on" : "proxy-off", r.ok ? "成功" : "");
+          } else {
+            logEvent("proxy-set-fail", r.error || "unknown");
+          }
+          const ps = await proxyState();
+          const out = {
+            enabled: effective,
+            ok: r.ok,
+            error: r.error || null,
+            level: ps.level || null,
+            mode: ps.mode || null
+          };
+          if (effective) {
+            // register immediately instead of waiting for the next alarm tick
+            heartbeat().catch(() => {});
+          }
+          return sendResponse(out);
+        } finally {
+          toggleBusy = false;
+        }
+      }
+
+      if (type === "emergency_off") {
+        // Last-resort escape hatch: clear the proxy no matter what state the
+        // UI thinks it is in, so a wedged extension can never keep the
+        // browser offline. clear_proxy_B.bat cannot undo extension-set
+        // proxies — only this can.
+        await new Promise((res) => {
+          try {
+            chrome.proxy.settings.clear({ scope: "regular" }, () => {
+              void chrome.runtime.lastError; res();
+            });
+          } catch (e) { res(); }
+        });
+        await storageSet({ enabled: false, failStreak: 0, offlineNotified: false });
+        logEvent("emergency-off", "手动紧急恢复");
+        return sendResponse({ ok: true, enabled: false });
       }
 
       if (type === "heartbeat") {
@@ -270,7 +429,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const d = await storageGet(["enabled", "clientName"]);
         const ps = await proxyState();
         const st = await probeStatus(d.clientName || "未命名终端");
-        return sendResponse({
+        const out = {
           version: chrome.runtime.getManifest().version,
           enabled: !!d.enabled,
           clientName: d.clientName || null,
@@ -279,7 +438,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           rules: ps.rules || null,
           probe: st,
           error: ps.error || null
-        });
+        };
+        // Persist every diagnostic so the popup can show "last result" even
+        // after the popup closes or the service worker is recycled.
+        out.at = Date.now();
+        storageSet({ lastDiag: out }).catch(() => {});
+        return sendResponse(out);
       }
 
       return sendResponse({ error: "unknown message type: " + type });
@@ -305,7 +469,18 @@ try {
       return heartbeat();
     }).catch(() => {});
   });
-  chrome.runtime.onStartup.addListener(() => { heartbeat().catch(() => {}); });
+  chrome.runtime.onStartup.addListener(() => {
+  // Chrome persists proxy settings across restarts, but a policy or another
+  // extension may have cleared them while we were away — self-heal here.
+  storageGet("enabled").then((d) => {
+    if (d.enabled) {
+      proxyState().then((ps) => {
+        if (!ps.error && ps.mode !== "fixed_servers") setProxy(true).catch(() => {});
+      }).catch(() => {});
+    }
+    return heartbeat();
+  }).catch(() => {});
+});
 } catch (e) {
   // alarms unavailable -> heartbeats degrade to popup-open-only. Not fatal.
 }
