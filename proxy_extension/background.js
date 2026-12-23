@@ -79,7 +79,28 @@ function storageSet(obj) {
 }
 
 // ---------------------------------------------------------------- proxy I/O
-function setProxy(on) {
+// Build the proxy config once; reused for both the regular and incognito
+// scopes. Chrome already bypasses loopback by default; we list it explicitly
+// so the intent is obvious. Include IPv6 loopback (::1 / [::1]) too — without
+// it, an IPv6-literal local site could be sent through A and break.
+// NOTE: do NOT add "<-loopback>" to bypassList. In Chrome it *removes* the
+// built-in loopback exemption, forcing 127.0.0.1 through the proxy and causing
+// a self-loop (the extension forwards its own proxy connections to itself).
+function proxyConfig() {
+  return {
+    mode: "fixed_servers",
+    rules: {
+      singleProxy: PROXY,
+      bypassList: ["127.0.0.1", "localhost", "::1", "[::1]"]
+    }
+  };
+}
+
+// Apply one scope ("regular" / "incognito"). Returns {ok, error}.
+// The incognito scope only works if the user enabled "Allow in Incognito"
+// for this extension; when unavailable Chrome reports an error, which we
+// treat as a best-effort miss — it must never fail the main (regular) toggle.
+function applyScope(on, scope) {
   return new Promise((resolve) => {
     try {
       const done = () => {
@@ -87,24 +108,9 @@ function setProxy(on) {
         resolve(e ? { ok: false, error: e } : { ok: true });
       };
       if (on) {
-        chrome.proxy.settings.set({
-          value: {
-            mode: "fixed_servers",
-            rules: {
-              singleProxy: PROXY,
-              // NOTE: do NOT add "<-loopback>" here. In Chrome it *removes*
-              // the built-in loopback exemption, i.e. it forces 127.0.0.1
-              // through the proxy -> the extension would forward its own
-              // proxy connections to itself (self loop, everything times out).
-              // Chrome already bypasses loopback by default; listing the
-              // addresses explicitly just makes that intent obvious.
-              bypassList: ["127.0.0.1", "localhost"]
-            }
-          },
-          scope: "regular"
-        }, done);
+        chrome.proxy.settings.set({ value: proxyConfig(), scope }, done);
       } else {
-        chrome.proxy.settings.clear({ scope: "regular" }, done);
+        chrome.proxy.settings.clear({ scope }, done);
       }
     } catch (e) {
       resolve({ ok: false, error: errText(e) || "unknown" });
@@ -112,10 +118,25 @@ function setProxy(on) {
   });
 }
 
-function proxyState() {
+// Enable/disable the proxy for BOTH scopes. The regular scope is authoritative
+// (drives ok/error and storage persistence); incognito is best-effort so a
+// user who hasn't granted incognito access still gets a working regular proxy.
+function setProxy(on) {
+  return applyScope(on, "regular").then(async (reg) => {
+    const inc = await applyScope(on, "incognito");
+    return {
+      ok: reg.ok,
+      error: reg.error || null,
+      incognitoOk: inc.ok,
+      incognitoError: inc.error || null
+    };
+  });
+}
+
+function proxyState(incognito) {
   return new Promise((resolve) => {
     try {
-      chrome.proxy.settings.get({ incognito: false }, (d) => {
+      chrome.proxy.settings.get({ incognito: !!incognito }, (d) => {
         const e = errText();
         if (e) return resolve({ error: e });
         d = d || {};
@@ -129,6 +150,16 @@ function proxyState() {
       resolve({ error: errText(e) || "unknown" });
     }
   });
+}
+
+// True when incognito windows are also routed through A on the expected port.
+// A missing incognito setting (no incognito access granted) => false, which the
+// popup surfaces as a warning rather than silently leaking the real IP.
+async function incognitoProtected() {
+  const ps = await proxyState(true);
+  if (ps.error || !ps.mode) return false;
+  const port = ps.rules && ps.rules.singleProxy && ps.rules.singleProxy.port;
+  return ps.mode === "fixed_servers" && port === 10800;
 }
 
 // ------------------------------------------------------------------ probing
@@ -325,9 +356,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const proxyOk = !en || (ps.mode === "fixed_servers" && rulesPort === 10800);
         if (en && !proxyOk) logEvent("proxy-overwritten",
           "mode=" + (ps.mode || "无") + " level=" + (ps.level || "?"));
-        const [ip, st] = await Promise.all([
+        const [ip, st, incOk] = await Promise.all([
           fetchIp(),
-          en ? probeStatus(d.clientName) : Promise.resolve(null)
+          en ? probeStatus(d.clientName) : Promise.resolve(null),
+          en ? incognitoProtected() : Promise.resolve(true)
         ]);
         if (st && st.ok && st.host) storageSet({ lastPeer: st.host }).catch(() => {});
         return sendResponse({
@@ -336,6 +368,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           mode: ps.mode || null,
           error: ps.error || null,
           proxyOk: proxyOk,
+          incognitoOk: incOk,
           ip: ip,
           probe: st,
           lastPeer: (st && st.ok && st.host) ? st.host : (d.lastPeer || null),
@@ -380,17 +413,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const effective = r.ok ? next : !!d.enabled;
           if (r.ok) {
             await storageSet({ enabled: next });
-            logEvent(next ? "proxy-on" : "proxy-off", r.ok ? "成功" : "");
+            logEvent(next ? "proxy-on" : "proxy-off",
+                     "成功" + (next && !r.incognitoOk ? "（无痕未授权）" : ""));
           } else {
             logEvent("proxy-set-fail", r.error || "unknown");
           }
           const ps = await proxyState();
+          const incOk = effective ? await incognitoProtected() : false;
           const out = {
             enabled: effective,
             ok: r.ok,
             error: r.error || null,
             level: ps.level || null,
-            mode: ps.mode || null
+            mode: ps.mode || null,
+            incognitoOk: incOk
           };
           if (effective) {
             // register immediately instead of waiting for the next alarm tick
@@ -407,13 +443,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         // UI thinks it is in, so a wedged extension can never keep the
         // browser offline. clear_proxy_B.bat cannot undo extension-set
         // proxies — only this can.
-        await new Promise((res) => {
-          try {
-            chrome.proxy.settings.clear({ scope: "regular" }, () => {
-              void chrome.runtime.lastError; res();
-            });
-          } catch (e) { res(); }
-        });
+        await Promise.all(["regular", "incognito"].map((scope) =>
+          new Promise((res) => {
+            try {
+              chrome.proxy.settings.clear({ scope }, () => {
+                void chrome.runtime.lastError; res();
+              });
+            } catch (e) { res(); }
+          })
+        ));
         await storageSet({ enabled: false, failStreak: 0, offlineNotified: false });
         logEvent("emergency-off", "手动紧急恢复");
         return sendResponse({ ok: true, enabled: false });
@@ -429,6 +467,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const d = await storageGet(["enabled", "clientName"]);
         const ps = await proxyState();
         const st = await probeStatus(d.clientName || "未命名终端");
+        const incOk = await incognitoProtected();
         const out = {
           version: chrome.runtime.getManifest().version,
           enabled: !!d.enabled,
@@ -436,6 +475,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           level: ps.level || null,          // controllable_by_this_extension?
           mode: ps.mode || null,
           rules: ps.rules || null,
+          incognitoOk: incOk,
           probe: st,
           error: ps.error || null
         };

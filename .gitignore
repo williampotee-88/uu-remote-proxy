@@ -13,3 +13,14 @@ __pycache__/
 
 # temporary PyInstaller spec from the rename-build flow
 proxyA_new.spec
+
+# temporary build output from the rename-build flow
+dist_tmp/
+
+# runtime artifacts (logs / persisted stats / startup errors)
+proxyA.log
+proxyA.log.*
+proxyA_state.json
+proxyA_error.txt
+dist/proxyA_error.txt
+dist/proxyA_old.exe

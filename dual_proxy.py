@@ -29,6 +29,8 @@ import os
 import socket
 import sys
 import time
+from collections import deque
+from logging.handlers import RotatingFileHandler
 from urllib.parse import parse_qs, urlsplit
 
 log = logging.getLogger("dualproxy")
@@ -63,7 +65,221 @@ _LISTEN_PORT = 10800
 # 请求根本发不到代理（实测 curl 即如此）；IP 字面量不触发解析，必然走代理。
 # 240.0.0.0/4 是 IANA 保留网段，永远不会分配给真实主机，安全。
 MAGIC_IP = "240.0.0.1"
-MAGIC_HOST = "a-status.proxy"   # 域名形式，双保险（部分客户端可能改写 IP）
+MAGIC_HOST = "a-status.proxy"   # 域名形式，双保险（部分客户端可能改写 IP)
+
+# ---------------------------------------------------------------- 运行加固
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))   # 日志/状态文件所在目录
+LOG_PATH = os.path.join(_BASE_DIR, "proxyA.log")
+STATE_PATH = os.path.join(_BASE_DIR, "proxyA_state.json")
+LOG_MAX_BYTES = 5 * 1024 * 1024   # 单日志文件上限 5MB
+LOG_BACKUPS = 3                    # 保留 3 个轮转备份（proxyA.log.1/.2/.3）
+CONNECT_TIMEOUT = 10   # 秒：到目标服务器的连接超时，避免不可达目标挂死、fd 泄漏
+MAX_CONNECTIONS = 512   # 并发连接上限，防止异常客户端占满 fd
+RELAY_IDLE_TIMEOUT = 300  # 秒：转发通道双向均无数据时回收，避免挂死连接长期占用
+_active_conns = 0       # 当前在处理的客户端连接数（单事件循环，无需加锁）
+
+# DNS 解析缓存：host -> (ip, expire_ts)。域名解析走线程池，缓存可省掉重复往返。
+_DNS_CACHE = {}
+_DNS_TTL = 300         # 秒
+_dns_lock = None       # 事件循环内延迟创建
+
+# 日志环形缓冲：供面板 /api/log 查看（落盘同时保留内存尾部）
+LOG_LINES = deque(maxlen=200)
+
+# 出口连通性自检结果：A 机自己能否访问外网（与代理转发路径分开）
+OUTBOUND = {"ok": None, "checked_at": 0, "ms": None, "error": None, "via": None}
+# 出口连通性探测目标：用 TCP 连接而非完整 HTTPS 握手，避免依赖 CA 证书、
+# 不受 TLS 握手慢/被拦截影响——只要 A 能建立到公网的 TCP 连接就算通。
+# 多目标依次兜底：任一可达即判定出口正常，避免单一目标偶发故障误报"异常"。
+OUTBOUND_TARGETS = [
+    ("www.baidu.com", 443),
+    ("www.qq.com", 443),
+    ("114.114.114.114", 53),   # 国内公共 DNS，TCP 53 通常可达
+]
+OUTBOUND_HOST = OUTBOUND_TARGETS[0][0]   # 兼容旧引用/测试
+OUTBOUND_PORT = OUTBOUND_TARGETS[0][1]
+
+
+class _BufferLogHandler(logging.Handler):
+    """把日志同时送进内存环形缓冲，供面板在线查看。"""
+    def emit(self, record):
+        try:
+            LOG_LINES.append(self.format(record))
+        except Exception:
+            pass
+
+
+def setup_logging(verbose=False):
+    """日志同时输出到控制台、轮转文件、内存缓冲。--noconsole 下文件是唯一排障依据。
+
+    文件用 RotatingFileHandler 限制单文件 5MB、保留 3 个备份，
+    避免 7×24 运行无限增长撑爆磁盘。"""
+    fmt = "%(asctime)s %(levelname)s %(message)s"
+    file_handler = RotatingFileHandler(
+        LOG_PATH, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format=fmt, datefmt="%H:%M:%S",
+        handlers=[logging.StreamHandler(sys.stdout),
+                  file_handler,
+                  _BufferLogHandler()])
+    # basicConfig 只给第一个 handler 设了格式，这里统一设置
+    for h in log.parent.handlers:
+        h.setFormatter(logging.Formatter(fmt, datefmt="%H:%M:%S"))
+
+
+def _http_reply(body, status=b"200 OK", ctype=b"text/plain; charset=utf-8",
+                extra=b""):
+    """统一的 HTTP/1.1 短连接应答构造（状态端点与错误页共用）。"""
+    return (b"HTTP/1.1 " + status + b"\r\nContent-Type: " + ctype +
+            b"\r\nContent-Length: %d\r\n" % len(body) +
+            b"Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: *\r\n" +
+            b"Connection: close\r\n" + extra + b"\r\n" + body)
+
+
+_BAD_GATEWAY_HTML = (
+    "<!doctype html><html lang='zh-CN'><meta charset='utf-8'>"
+    "<title>无法连接目标</title>"
+    "<body style='font-family:system-ui,\"Microsoft YaHei\",sans-serif;padding:32px'>"
+    "<h2>代理无法连接到目标网站</h2>"
+    "<p>A 机代理已收到请求，但连接目标时失败。常见原因：</p>"
+    "<ul><li>A 机自身网络中断或 DNS 故障</li>"
+    "<li>目标网站不可达 / 端口错误</li>"
+    "<li>公司或运营商网络策略拦截</li></ul>"
+    "<p>请到 A 机打开状态面板查看「出口连通性」，确认 A 能否上网。</p></body></html>"
+).encode("utf-8")
+
+
+async def _open_remote(host, port):
+    """带超时的目标连接；域名解析结果缓存 TTL 秒。"""
+    loop = asyncio.get_running_loop()
+    addr = host
+    if host and not _is_ip_literal(host):
+        global _dns_lock
+        if _dns_lock is None:
+            _dns_lock = asyncio.Lock()
+        cached = _DNS_CACHE.get(host)
+        if cached and cached[1] > time.time():
+            addr = cached[0]
+        else:
+            try:
+                async with _dns_lock:
+                    cached = _DNS_CACHE.get(host)
+                    if cached and cached[1] > time.time():
+                        addr = cached[0]
+                    else:
+                        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+                        if infos:
+                            addr = infos[0][4][0]
+                            _DNS_CACHE[host] = (addr, time.time() + _DNS_TTL)
+            except Exception as exc:
+                log.debug("DNS 解析失败 %s: %r，交由系统重试", host, exc)
+                addr = host
+    return await asyncio.wait_for(asyncio.open_connection(addr, port),
+                                  timeout=CONNECT_TIMEOUT)
+
+
+def _is_ip_literal(host):
+    if not host:
+        return False
+    try:
+        socket.inet_pton(socket.AF_INET, host)
+        return True
+    except OSError:
+        pass
+    try:
+        socket.inet_pton(socket.AF_INET6, host.strip("[]"))
+        return True
+    except OSError:
+        return False
+
+
+def _port_available(host, port):
+    """启动前预检监听端口是否空闲；返回 (ok, 说明)。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind((host if host != "0.0.0.0" else "0.0.0.0", port))
+        return True, None
+    except OSError as exc:
+        return False, str(exc)
+    finally:
+        s.close()
+
+
+def _save_state():
+    """持久化累计连接数与流量，重启后不清零。"""
+    try:
+        data = {
+            "total": STATS["total"],
+            "up": TRAFFIC["up"],
+            "down": TRAFFIC["down"],
+            "saved_at": time.time(),
+        }
+        tmp = STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, STATE_PATH)
+    except Exception as exc:
+        log.debug("保存状态失败: %r", exc)
+
+
+def _load_state():
+    try:
+        with open(STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        STATS["total"] = int(data.get("total", 0))
+        TRAFFIC["up"] = int(data.get("up", 0))
+        TRAFFIC["down"] = int(data.get("down", 0))
+        log.info("已恢复历史统计：连接 %d，流量 ↑%d ↓%d",
+                 STATS["total"], TRAFFIC["up"], TRAFFIC["down"])
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log.debug("读取历史状态失败: %r", exc)
+
+
+async def _check_outbound():
+    """探测 A 自身外网连通性（不经过本代理，直连 TCP 到公网主机）。
+
+    依次尝试 OUTBOUND_TARGETS，任一可达即判定出口正常并记录其耗时；
+    全部失败才判定异常，错误信息汇总第一个目标的失败原因。单目标超时
+    控制在 CONNECT_TIMEOUT 内，总探测时间约 = 目标数 × 超时，故后台任务
+    每 60 秒执行一次不会堆叠。"""
+    t0 = time.time()
+    errors = []
+    for host, port in OUTBOUND_TARGETS:
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port),
+                timeout=CONNECT_TIMEOUT)
+            _close(writer)
+            OUTBOUND.update(ok=True, checked_at=time.time(),
+                            ms=int((time.time() - t0) * 1000),
+                            error=None, via="%s:%d" % (host, port))
+            return
+        except Exception as exc:
+            errors.append("%s:%d %s" % (host, port, str(exc)[:80]))
+    OUTBOUND.update(ok=False, checked_at=time.time(), ms=None,
+                    error="; ".join(errors)[:200], via=None)
+
+
+def _prune_clients():
+    """清理长期不上报的终端（超过 TTL 数倍），避免字典无限增长。"""
+    now = time.time()
+    cutoff = now - CLIENT_TTL * 10
+    for name in [n for n, c in CLIENTS.items() if c.get("last", 0) < cutoff]:
+        del CLIENTS[name]
+        log.info("清理离线终端: %s", name)
+
+
+async def _maintenance_loop():
+    """后台维护：出口探测 + 终端清理 + 状态持久化，每 60 秒一次。"""
+    while True:
+        await _check_outbound()
+        _prune_clients()
+        _save_state()
+        await asyncio.sleep(60)
 
 
 def _is_magic(host):
@@ -84,15 +300,10 @@ async def _answer_status(c_writer, path, tag):
                              tag.rpartition(":")[0] if tag else None)
         payload = _status_json()
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    c_writer.write(b"HTTP/1.1 200 OK\r\n"
-                   b"Content-Type: application/json; charset=utf-8\r\n"
-                   b"Access-Control-Allow-Origin: *\r\n"
-                   b"Access-Control-Expose-Headers: *\r\n"
-                   b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
     # 必须把 body 真正发出去：只发头部会让客户端按 Content-Length 等待实体，
     # 结果连接被关闭 -> curl 报 "transfer closed"(rc=18)、浏览器报
     # "Failed to fetch"，表现为「上网正常但取不到 A 状态」。
-    c_writer.write(body)
+    c_writer.write(_http_reply(body, ctype=b"application/json; charset=utf-8"))
     await c_writer.drain()
 
 
@@ -154,18 +365,21 @@ def _close(writer):
 
 
 async def _pump(reader, writer, tag, direction=None):
-    """单向搬运数据，直到任一侧关闭或出错。direction 为流量统计方向。"""
+    """单向搬运数据，直到任一侧关闭、空闲超时或出错。direction 为流量统计方向。"""
     try:
         while True:
-            data = await reader.read(BUF_SIZE)
+            # 空闲超时：长时间无数据即结束本方向，配合 _relay 的 FIRST_COMPLETED
+            # 回收整条连接，避免挂死连接长期占用 fd。
+            data = await asyncio.wait_for(reader.read(BUF_SIZE),
+                                          timeout=RELAY_IDLE_TIMEOUT)
             if not data:
                 break
             if direction:
                 TRAFFIC[direction] += len(data)
             writer.write(data)
             await writer.drain()
-    except asyncio.CancelledError:
-        pass
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        pass   # 超时属正常回收，不记错误
     except Exception as exc:
         log.debug("[%s] 传输中断: %r", tag, exc)
     finally:
@@ -266,10 +480,28 @@ async def _handle_socks5(c_reader, c_writer, tag, bump):
         return
 
     try:
-        r_reader, r_writer = await asyncio.open_connection(host, port)
+        r_reader, r_writer = await _open_remote(host, port)
+    except asyncio.TimeoutError:
+        # 连接目标超时：A 出口可能不通或被防火墙静默丢弃
+        log.info("[%s] SOCKS5 连接超时 %s:%d (10s 内未建立)", tag, host, port)
+        reply(0x06)   # TTL expired：客户端通常显示为超时
+        await c_writer.drain()
+        return
+    except (socket.gaierror, socket.herror):
+        # DNS 解析失败：A 的 DNS 故障或域名不存在
+        log.info("[%s] SOCKS5 DNS 解析失败 %s:%d", tag, host, port, exc_info=True)
+        reply(0x04)   # Host unreachable
+        await c_writer.drain()
+        return
+    except ConnectionRefusedError:
+        # 目标主动拒绝：端口未监听或服务未启动
+        log.info("[%s] SOCKS5 连接被拒 %s:%d", tag, host, port)
+        reply(0x05)   # Connection refused
+        await c_writer.drain()
+        return
     except Exception as exc:
         log.info("[%s] SOCKS5 连接失败 %s:%d (%r)", tag, host, port, exc)
-        reply(0x01)
+        reply(0x01)   # 常规失败
         await c_writer.drain()
         return
 
@@ -329,10 +561,12 @@ async def _handle_http(c_reader, c_writer, first_byte, tag, bump):
     if method == "CONNECT":
         host, port = _split_hostport(target, 443)
         try:
-            r_reader, r_writer = await asyncio.open_connection(host, port)
+            r_reader, r_writer = await _open_remote(host, port)
         except Exception as exc:
             log.info("[%s] CONNECT 失败 %s:%d (%r)", tag, host, port, exc)
-            bad(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            bad(_http_reply(_BAD_GATEWAY_HTML, status=b"502 Bad Gateway",
+                            ctype=b"text/html; charset=utf-8"))
+            await c_writer.drain()
             return
         c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await c_writer.drain()
@@ -373,10 +607,12 @@ async def _handle_http(c_reader, c_writer, first_byte, tag, bump):
         payload = request_line + b"".join(header_lines) + b"\r\n"
 
     try:
-        r_reader, r_writer = await asyncio.open_connection(host, port)
+        r_reader, r_writer = await _open_remote(host, port)
     except Exception as exc:
         log.info("[%s] HTTP 转发失败 %s:%d (%r)", tag, host, port, exc)
-        bad(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        bad(_http_reply(_BAD_GATEWAY_HTML, status=b"502 Bad Gateway",
+                        ctype=b"text/html; charset=utf-8"))
+        await c_writer.drain()
         return
 
     log.info("[%s] HTTP %s %s:%d", tag, method, host, port)
@@ -390,8 +626,16 @@ async def _handle_http(c_reader, c_writer, first_byte, tag, bump):
 # ---------------------------------------------------------------- 入口
 
 async def _handle_client(c_reader, c_writer):
+    global _active_conns
     peer = c_writer.get_extra_info("peername")
     tag = "%s:%s" % (peer[0], peer[1]) if peer else "?"
+
+    # 并发上限：已满时直接拒绝并关闭，避免异常客户端把 fd 占满拖垮整个代理。
+    if _active_conns >= MAX_CONNECTIONS:
+        log.warning("[%s] 并发连接已达上限 %d，拒绝新连接", tag, MAX_CONNECTIONS)
+        _close(c_writer)
+        return
+    _active_conns += 1
     logged = 0
 
     def bump(proto, target):
@@ -400,12 +644,11 @@ async def _handle_client(c_reader, c_writer):
         _log_conn(tag, proto, target)
 
     try:
-        first = await asyncio.wait_for(c_reader.readexactly(1), FIRST_BYTE_TIMEOUT)
-    except Exception:
-        _close(c_writer)
-        return
+        try:
+            first = await asyncio.wait_for(c_reader.readexactly(1), FIRST_BYTE_TIMEOUT)
+        except Exception:
+            return   # 首字节超时/断开：由外层 finally 统一释放
 
-    try:
         if first == b"\x05":
             await _handle_socks5(c_reader, c_writer, tag, bump)
         else:
@@ -416,6 +659,7 @@ async def _handle_client(c_reader, c_writer):
         log.warning("[%s] 处理异常: %r", tag, exc)
     finally:
         STATS["active"] -= logged
+        _active_conns -= 1
         _close(c_writer)
 
 
@@ -441,6 +685,12 @@ def _status_json():
         "client_ttl": CLIENT_TTL,
         # 供 B 端确认本 A 端是否支持「经代理通道的保留地址探测」
         "magic_ip": MAGIC_IP,
+        # A 自身外网连通性（直连探测结果），供面板与排障使用
+        "outbound_ok": OUTBOUND["ok"],
+        "outbound_ms": OUTBOUND["ms"],
+        "outbound_error": OUTBOUND["error"],
+        "outbound_via": OUTBOUND.get("via"),   # 命中的探测目标 host:port，便于排障
+        "agent_version": "2.1",   # 供面板判断 A 端版本；2.1=日志轮转+出口多目标+并发/超时加固
     }
 
 
@@ -455,6 +705,8 @@ def _dashboard_html():
 <style>
   body{font-family:system-ui,"Microsoft YaHei",sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
   h1{font-size:20px;margin:0 0 16px}
+  .ver{display:inline-block;font-size:11px;font-weight:600;color:#93c5fd;background:#1e3a5f;
+       border:1px solid #2d5a8f;border-radius:6px;padding:2px 8px;margin-left:10px;vertical-align:middle}
   .cards{display:flex;gap:16px;flex-wrap:wrap;margin-bottom:20px}
   .card{background:#1e293b;border-radius:12px;padding:16px 20px;min-width:140px;flex:1}
   .card .v{font-size:26px;font-weight:700;margin-top:6px}
@@ -471,7 +723,7 @@ def _dashboard_html():
 </style>
 </head>
 <body>
-  <h1><span class="dot"></span>A 机网络出口代理 — 运行状态</h1>
+  <h1><span class="dot"></span>A 机网络出口代理 — 运行状态<span class="ver" id="verBadge">v?</span></h1>
   <div class="cards">
     <div class="card"><div class="k">状态</div><div class="v" id="state">运行中</div></div>
     <div class="card"><div class="k">监听地址</div><div class="v" id="addr">-</div></div>
@@ -481,6 +733,15 @@ def _dashboard_html():
     <div class="card"><div class="k">总流量（↑+↓）</div><div class="v" id="ttotal">0 B</div></div>
     <div class="card"><div class="k">实时速度</div><div class="v" id="tspeed">↑ 0 | ↓ 0</div></div>
     <div class="card"><div class="k">接入终端（在线）</div><div class="v" id="clients">0</div></div>
+    <div class="card"><div class="k">A 机出口连通</div><div class="v" id="outbound">检测中…</div></div>
+  </div>
+  <div style="margin-bottom:10px">
+    <button id="logBtn" onclick="toggleLog()"
+            style="background:#334155;color:#cbd5e1;border:none;padding:8px 14px;
+                   border-radius:8px;cursor:pointer;font-size:13px">查看运行日志</button>
+    <pre id="logBox" style="display:none;background:#0b1220;color:#94a3b8;padding:12px;
+         border-radius:8px;font-size:11px;line-height:1.6;max-height:280px;overflow:auto;
+         white-space:pre-wrap;word-break:break-all"></pre>
   </div>
   <h2>接入终端</h2>
   <table>
@@ -522,6 +783,8 @@ async function tick(){
     // 加 cache: no-store 避免浏览器/扩展缓存状态；个别浏览器扩展会 monkey-patch
     // fetch，因此只失败时累计，连续 3 次失败才真正把状态改为"无法连接"，避免偶发一闪。
     var r=await fetch("/api/status",{cache:"no-store"});var d=await r.json();
+    var vb=document.getElementById("verBadge");
+    if(vb&&d.agent_version)vb.textContent="v"+d.agent_version;
     document.getElementById("addr").textContent=d.listen_host+":"+d.listen_port;
     document.getElementById("uptime").textContent=fmt(d.uptime);
     document.getElementById("total").textContent=d.total;
@@ -532,6 +795,16 @@ async function tick(){
       "↑ "+speedOf(d.traffic_up||0,_pt&&_pt.up,now,_ptd)+" | ↓ "+
       speedOf(d.traffic_down||0,_pt&&_pt.down,now,_ptd);
     _pt={up:d.traffic_up||0,down:d.traffic_down||0};_ptd=now;
+    var ob=document.getElementById("outbound");
+    if(ob){
+      if(d.outbound_ok===true){ob.textContent="正常 ("+(d.outbound_ms||0)+"ms)";ob.style.color="#22c55e";ob.title="探测目标 "+(d.outbound_via||"未知")+"，检查时间 "+new Date().toLocaleTimeString();}
+      else if(d.outbound_ok===false){ob.textContent="异常";ob.style.color="#f85149";ob.title=d.outbound_error||"";}
+      else if(!("outbound_ok" in d)){
+        // 字段缺失 = 这是旧版 A 端在应答，面板却来自新版 exe（缓存或进程未重启）
+        ob.textContent="旧版 A";ob.style.color="#f85149";
+        ob.title="当前 A 端版本较旧，不支持出口自检。请关闭旧进程并启动新版 proxyA.exe。";}
+      else {ob.textContent="检测中…";ob.style.color="#94a3b8";ob.title="首次探测约需 10 秒";}
+    }
     var cl=d.clients||[];
     document.getElementById("clients").textContent=(d.clients_online||0)+" / "+cl.length;
     var cb=document.getElementById("crows");
@@ -547,12 +820,13 @@ async function tick(){
     if(!d.recent.length){tb.innerHTML='<tr><td colspan="4">暂无连接</td></tr>';}
     else{
       tb.innerHTML=d.recent.slice().reverse().map(function(e){
-        return '<tr><td>'+e.ts+'</td><td><span class="tag">'+e.proto+'</span></td><td>'+e.client+'</td><td>'+e.target+'</td></tr>';
+        return '<tr><td>'+esc(e.ts)+'</td><td><span class="tag">'+esc(e.proto)+'</span></td><td>'+esc(e.client)+'</td><td>'+esc(e.target)+'</td></tr>';
       }).join('');
     }
     var st=document.getElementById("state");
     if(st){st.textContent="运行中";st.style.color="#22c55e";}
     _failCnt=0;
+    if(logOpen)loadLog();
   }catch(e){
     _failCnt++;
     if(_failCnt>=3){
@@ -561,7 +835,36 @@ async function tick(){
     }
   }
 }
-var tickTimer=setInterval(tick,1000);
+// 页面不可见时暂停轮询，避免后台标签页持续刷新占用资源
+var tickTimer=null;
+function startTick(){if(!tickTimer)tickTimer=setInterval(function(){
+  if(document.visibilityState!=="hidden")tick();},1000);}
+function stopTick(){if(tickTimer){clearInterval(tickTimer);tickTimer=null;}}
+document.addEventListener("visibilitychange",function(){
+  if(document.visibilityState==="visible")tick();
+});
+startTick();
+
+// 运行日志查看：点击展开时拉取一次，之后随面板刷新
+var logOpen=false;
+async function toggleLog(){
+  logOpen=!logOpen;
+  var box=document.getElementById("logBox");
+  var btn=document.getElementById("logBtn");
+  box.style.display=logOpen?"block":"none";
+  btn.textContent=logOpen?"隐藏运行日志":"查看运行日志";
+  if(logOpen)await loadLog();
+}
+async function loadLog(){
+  if(!logOpen)return;
+  try{
+    var r=await fetch("/api/log",{cache:"no-store"});
+    var lines=await r.json();
+    var box=document.getElementById("logBox");
+    box.textContent=lines.length?lines.join("\\n"):"(暂无日志)";
+    box.scrollTop=box.scrollHeight;
+  }catch(e){}
+}
 
 // 「停止代理」：进程会在应答后立刻退出，fetch 常常被直接断开（属正常），
 // 因此无论成功/失败都要给一个明确结果，不能让按钮永远停在「正在停止…」。
@@ -573,7 +876,7 @@ async function stopProxy(){
   try{
     await fetch("/api/stop",{method:"POST",cache:"no-store"});
   }catch(e){}
-  clearInterval(tickTimer);
+  stopTick();
   b.textContent="已停止";
   b.style.background="#1f883d";
   b.style.cursor="default";
@@ -613,31 +916,27 @@ async def _handle_status(reader, writer):
             asyncio.get_event_loop().call_later(0.5, os._exit, 0)
             return
 
-        if path.split("?", 1)[0] == "/api/status":
+        route = path.split("?", 1)[0]
+        if route == "/api/status":
             # 带 ?client=<终端名> 时完成该终端的登记/心跳
             _register_client(_client_from_query(path), peer_ip)
             body = json.dumps(_status_json(), ensure_ascii=False).encode("utf-8")
-            head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
-                    b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
-            writer.write(head + body)
-        elif path.split("?", 1)[0] == "/api/clients":
+            writer.write(_http_reply(body, ctype=b"application/json; charset=utf-8"))
+        elif route == "/api/clients":
             _cl = _clients_json()
             body = json.dumps({"clients": _cl,
                                "clients_online": sum(1 for c in _cl if c["online"])},
                               ensure_ascii=False).encode("utf-8")
-            head = (b"HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\n"
-                    b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(body))
-            writer.write(head + body)
-        elif path in ("/", "/index.html", "/dashboard"):
+            writer.write(_http_reply(body, ctype=b"application/json; charset=utf-8"))
+        elif route == "/api/log":
+            # 面板「查看运行日志」：返回内存环形缓冲中的最近日志
+            body = json.dumps(list(LOG_LINES), ensure_ascii=False).encode("utf-8")
+            writer.write(_http_reply(body, ctype=b"application/json; charset=utf-8"))
+        elif route in ("/", "/index.html", "/dashboard"):
             html = _dashboard_html().encode("utf-8")
-            head = (b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-                    b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(html))
-            writer.write(head + html)
+            writer.write(_http_reply(html, ctype=b"text/html; charset=utf-8"))
         else:
-            body = b"not found"
-            head = (b"HTTP/1.1 404 Not Found\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
-                    % len(body))
-            writer.write(head + body)
+            writer.write(_http_reply(b"not found", status=b"404 Not Found"))
         await writer.drain()
     except Exception:
         pass
@@ -649,9 +948,23 @@ async def _handle_status(reader, writer):
 
 async def main(args):
     global _LISTEN_HOST, _LISTEN_PORT
-    server = await asyncio.start_server(_handle_client, args.host, args.port)
+
+    # 启动前预检代理端口：被占用时给出明确原因（否则 --noconsole 下静默退出）
+    ok, why = _port_available(args.host, args.port)
+    if not ok:
+        msg = ("代理端口 %s:%d 已被占用（可能已有一个 proxyA 在运行）。"
+               "请先停止旧实例再启动。%s" % (args.host, args.port, why or ""))
+        log.error(msg)
+        raise RuntimeError(msg)
+
+    try:
+        server = await asyncio.start_server(_handle_client, args.host, args.port)
+    except OSError as exc:
+        log.error("代理端口启动失败 %s:%d: %r", args.host, args.port, exc)
+        raise
     _LISTEN_HOST, _LISTEN_PORT = args.host, args.port
     STATS["start_time"] = time.time()
+    _load_state()   # 恢复历史累计（连接数/流量），重启不清零
     addrs = ", ".join("%s:%d" % s.getsockname()[:2] for s in server.sockets)
 
     status_srv = None
@@ -661,21 +974,30 @@ async def main(args):
         except Exception as exc:
             log.warning("状态面板启动失败（端口 %d 被占用？）：%r", args.web_port, exc)
 
+    # 后台维护：出口连通性自检 / 终端清理 / 状态持久化
+    maint = asyncio.ensure_future(_maintenance_loop())
+    asyncio.ensure_future(_check_outbound())   # 启动即探测，面板打开时通常已有结果
+
     print("=" * 60)
     print(" 双协议代理已启动（SOCKS5 + HTTP）")
     print(" 监听地址   : %s" % addrs)
     print(" B 机配置   : 代理指向映射后的 127.0.0.1:%d" % args.port)
     if status_srv:
         print(" 状态面板   : 浏览器打开 http://127.0.0.1:%d/" % args.web_port)
-    print(" 停止       : Ctrl+C")
+    print(" 运行日志   : %s" % LOG_PATH)
+    print(" 停止       : Ctrl+C 或面板「停止代理」")
     print("=" * 60)
 
-    async with server:
-        if status_srv:
-            async with status_srv:
-                await asyncio.gather(server.serve_forever(), status_srv.serve_forever())
-        else:
-            await server.serve_forever()
+    try:
+        async with server:
+            if status_srv:
+                async with status_srv:
+                    await asyncio.gather(server.serve_forever(), status_srv.serve_forever())
+            else:
+                await server.serve_forever()
+    finally:
+        maint.cancel()
+        _save_state()   # 正常退出前落盘一次（Ctrl+C 路径）
 
 
 if __name__ == "__main__":
@@ -695,12 +1017,14 @@ if __name__ == "__main__":
     if args.no_panel:
         args.web_port = 0
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    setup_logging(verbose=args.verbose)
 
     try:
         asyncio.run(main(args))
     except KeyboardInterrupt:
         print("\n代理已停止。")
+    except RuntimeError as exc:
+        # 端口占用等启动失败：--noconsole 下无窗口，日志已落盘；命令行可见此消息
+        print("启动失败: %s" % exc, file=sys.stderr)
+        sys.exit(2)
     sys.exit(0)

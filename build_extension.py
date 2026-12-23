@@ -13,10 +13,12 @@ Usage:
 """
 
 import argparse
+import importlib.util
 import json
 import re
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -84,6 +86,39 @@ def main() -> int:
             print(f"ERROR: syntax in {f}:\n{r.stderr}")
             return 1
         print(f"node --check {f}: ok")
+
+    # 2b) A-side dashboard inline JS gate.
+    # dual_proxy.py embeds JS inside a plain triple-quoted Python string; an
+    # unescaped "\n" there silently becomes a real newline and breaks the whole
+    # <script>. Extract the generated script and run node --check on it so this
+    # class of bug is caught at build time instead of showing a frozen panel.
+    dp_path = ROOT / "dual_proxy.py"
+    if dp_path.exists():
+        try:
+            spec = importlib.util.spec_from_file_location("dual_proxy_build", dp_path)
+            dp = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(dp)
+            html = dp._dashboard_html()
+            m = re.search(r"<script>(.*?)</script>", html, re.S)
+            if not m:
+                print("ERROR: no <script> in dashboard HTML")
+                return 1
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8",
+                                             delete=False) as tf:
+                tf.write(m.group(1))
+                tmp_js = tf.name
+            try:
+                r = subprocess.run(["node", "--check", tmp_js],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    print(f"ERROR: dashboard inline JS syntax:\n{r.stderr}")
+                    return 1
+                print("node --check dashboard inline JS: ok")
+            finally:
+                Path(tmp_js).unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"ERROR: dashboard JS gate failed: {exc!r}")
+            return 1
 
     # 3) regression-sensitive markers
     ok = True
