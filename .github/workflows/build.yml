@@ -6,6 +6,11 @@ on:
     tags: [ 'v*' ]
   workflow_dispatch:
 
+# action-gh-release needs write access to create releases and upload assets.
+# Default GITHUB_TOKEN permissions can be read-only depending on repo settings.
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
